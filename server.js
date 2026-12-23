@@ -11,11 +11,12 @@ const wss = new WebSocketServer({ server, maxPayload: 4096 });
 const rooms = new Map(); // kod -> { code, public, hostId, nextId, settings, players: Map, match }
 
 const MODES = [1, 2, 3, 5, 10];
+const DIFFS = ["easy", "normal", "hard"];
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
 const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die"]);
-const DEFAULTS = { mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false };
+const DEFAULTS = { mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
 
 function send(ws, msg) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
@@ -68,10 +69,16 @@ function publishRooms() {
 // Botlar açıksa boş slotları doldurur, kapalıysa hepsini kaldırır
 function fillBots(room) {
   const size = room.settings.mode;
+  const match = room.match;
+  const running = !!match && match.phase !== "over";
+  // maç sürerken henüz oyuna girmemiş oyuncu botun yerini almaz
+  const plays = (p) => p.bot || !running || p.entered;
   for (const team of [1, 2]) {
-    let list = members(room, team);
+    let list = members(room, team).filter(plays);
     for (const bot of list.filter((p) => p.bot).reverse()) {
       if (room.settings.bots && list.length <= size) break;
+      // tur ortasında hayattaki bot silinmez, yoksa biri katıldığı anda tur biterdi
+      if (running && match.phase === "live" && match.alive.has(bot.id)) continue;
       room.players.delete(bot.id);
       list = list.filter((p) => p !== bot);
     }
@@ -80,6 +87,13 @@ function fillBots(room) {
       room.players.set(id, { id, ws: null, bot: true, team, name: "Bot " + id });
     }
   }
+}
+
+// Bot listesi değiştiyse odadakilere de bildir
+function refreshBots(room) {
+  const before = [...room.players.keys()].join();
+  fillBots(room);
+  if ([...room.players.keys()].join() !== before) sendLobby(room);
 }
 
 function sendLobby(room) {
@@ -157,6 +171,14 @@ function startBuyPhase(room, fresh) {
   const match = room.match;
   if (!match || match.phase === "over") return;
   clearTimeout(match.timer);
+  refreshBots(room);
+  // bir takımda oynayacak kimse yoksa karşı takıma bedava tur yazılmasın: bekle
+  if (![1, 2].every((team) => members(room, team).some((p) => p.bot || p.entered))) {
+    match.phase = "wait";
+    match.expired = true;
+    broadcast(room, { t: "notice", text: "Rakip takımın oyuna girmesi bekleniyor…" });
+    return;
+  }
   match.damage.clear(); // asist kayıtları tur başına
   match.drops.clear();
   for (const p of room.players.values()) p.got = null;
@@ -216,10 +238,11 @@ function leave(ws) {
   fillBots(room);
   if (room.match && (!members(room, 1).length || !members(room, 2).length)) {
     stopMatch(room);
+    fillBots(room);
     broadcast(room, { t: "abort" });
   }
   sendLobby(room);
-  if (room.match && room.match.phase === "wait" && rest.every((p) => p.entered)) startBuyPhase(room, true);
+  if (room.match && room.match.phase === "wait" && rest.every((p) => p.entered)) startBuyPhase(room, room.match.round === 0);
   else checkWipe(room);
 }
 
@@ -229,8 +252,6 @@ function addHuman(room, ws, name) {
   const team = count(1) <= count(2) ? 1 : 2;
   if (count(team) >= size) return send(ws, { t: "error", text: "Oda dolu." });
   const id = room.nextId++;
-  const bot = members(room, team).find((p) => p.bot);
-  if (bot && members(room, team).length >= size) room.players.delete(bot.id);
   room.players.set(id, { id, ws, name, team, bot: false, entered: false });
   ws.room = room.code;
   ws.id = id;
@@ -255,6 +276,7 @@ function applySettings(room, s) {
     ff: !!s.ff,
     barrier: !!s.barrier,
     bots: !!s.bots,
+    diff: DIFFS.includes(s.diff) ? s.diff : old.diff,
   };
   fillBots(room);
   sendLobby(room);
@@ -325,12 +347,13 @@ const handlers = {
     if (match.phase === "over") {
       send(me.ws, matchEndMessage(room));
     } else if (match.phase === "wait") {
-      if (humans(room).every((p) => p.entered)) startBuyPhase(room, true);
+      if (match.expired || humans(room).every((p) => p.entered)) startBuyPhase(room, match.round === 0);
     } else if (match.phase === "buy") {
       match.alive.add(me.id);
+      refreshBots(room);
       send(me.ws, buyMessage(room, true, Math.max(1, (match.buyEnds - Date.now()) / 1000)));
     } else {
-      send(me.ws, { t: "drops", drops: [...match.drops.values()] });
+      send(me.ws, { t: "drops", drops: [...match.drops.values()], round: match.round, score: match.score });
     }
   },
   chat(room, me, msg) {
@@ -357,7 +380,9 @@ const handlers = {
     const from = actor(room, ws, msg.from);
     const to = room.players.get(msg.to);
     const dmg = Number(msg.dmg);
-    if (!to || !match.alive.has(to.id) || !match.alive.has(from.id) || !Number.isFinite(dmg)) return;
+    // atıldıktan sonra sahibi ölse de el bombası hasar verir
+    const thrown = msg.name === "EL BOMBASI";
+    if (!to || !match.alive.has(to.id) || (!match.alive.has(from.id) && !thrown) || !Number.isFinite(dmg)) return;
     if (to !== from && to.team === from.team && !room.settings.ff) return;
     if (to.team !== from.team && dmg > 0) {
       if (!match.damage.has(to.id)) match.damage.set(to.id, new Set());
@@ -379,15 +404,18 @@ const handlers = {
     broadcast(room, { t: "dropped", d: addDrop(room.match, placed(me, gun)), by: me.id });
   },
   // İlk gelen istek silahı alır; alma ve eldekini bırakma tek adımda yapılır
-  pickup(room, me, msg) {
+  pickup(room, me, msg, ws) {
     const match = room.match;
+    const who = actor(room, ws, msg.id);
+    // bot bu arada odadan çıktıysa silah kurucuya yazılmasın
+    if (msg.id !== undefined && who.id !== msg.id) return;
     const d = match && match.drops.get(msg.drop);
-    if (!d || !canCarry(match, me) || !near(me, d)) return send(me.ws, { t: "pickup_fail" });
+    if (!d || !canCarry(match, who) || !near(who, d)) return send(ws, { t: "pickup_fail", ...(who.bot && { id: who.id, drop: msg.drop }) });
     match.drops.delete(d.id);
     const gun = cleanGun(msg.swap);
-    const swap = gun ? addDrop(match, placed(me, gun)) : null;
-    me.got = { seq: (me.got ? me.got.seq : 0) + 1, gun: d, out: swap ? swap.w : null, side: !!msg.side };
-    broadcast(room, { t: "picked", d, swap, by: me.id, seq: me.got.seq });
+    const swap = gun ? addDrop(match, placed(who, gun)) : null;
+    who.got = { seq: (who.got ? who.got.seq : 0) + 1, gun: d, out: swap ? swap.w : null, side: !!msg.side };
+    broadcast(room, { t: "picked", d, swap, by: who.id, seq: who.got.seq });
   },
   die(room, me, msg, ws) {
     const match = room.match;
@@ -417,7 +445,7 @@ wss.on("connection", (ws) => {
   ws.on("pong", () => { ws.alive = true; });
   // dinleyici olmazsa büyük/bozuk bir paket tüm sunucuyu düşürür
   ws.on("error", (err) => console.warn("Bağlantı hatası:", err.message));
-  ws.on("message", (raw) => {
+  const onMessage = (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (!msg || typeof msg !== "object") return;
@@ -452,6 +480,11 @@ wss.on("connection", (ws) => {
       }
     }
     handlers[msg.t](room, room.players.get(ws.id), msg, ws);
+  };
+
+  // tek bir bozuk mesaj tüm sunucuyu (ve bütün odaları) düşürmesin
+  ws.on("message", (raw) => {
+    try { onMessage(raw); } catch (err) { console.warn("Mesaj işlenemedi:", err.message); }
   });
 
   ws.on("close", () => leave(ws));

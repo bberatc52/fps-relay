@@ -103,7 +103,7 @@ function stopMatch(room) {
 
 function startMatch(room) {
   if (room.match || !members(room, 1).length || !members(room, 2).length) return false;
-  room.match = { phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), buyEnds: 0, timer: null };
+  room.match = { phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), drops: new Map(), dropId: 0, buyEnds: 0, timer: null };
   room.match.timer = setTimeout(() => startBuyPhase(room, true), ENTER_TIMEOUT_MS);
   sendLobby(room);
   return true;
@@ -120,6 +120,7 @@ function buyMessage(room, fresh, duration) {
     score: m.score,
     alive: [...m.alive],
     stats: m.stats,
+    drops: [...m.drops.values()],
   };
 }
 
@@ -133,6 +134,8 @@ function startBuyPhase(room, fresh) {
     match.stats = {};
   }
   match.damage.clear(); // asist kayıtları tur başına
+  match.drops.clear();
+  for (const p of room.players.values()) p.got = null;
   match.round++;
   match.phase = "buy";
   match.alive = new Set([...room.players.values()].filter((p) => p.bot || p.entered).map((p) => p.id));
@@ -203,6 +206,7 @@ function addHuman(room, ws, name) {
   fillBots(room);
   send(ws, { t: "joined", id });
   sendLobby(room);
+  checkWipe(room); // yerine girilen bot takımın son hayattakisi olabilir
 }
 
 function applySettings(room, s) {
@@ -221,6 +225,36 @@ function applySettings(room, s) {
   };
   fillBots(room);
   sendLobby(room);
+}
+
+// Yerdeki silahların tek doğru kaynağı sunucudur
+function cleanGun(g) {
+  if (!g || !Number.isInteger(g.w) || g.w < 0 || g.w > 63 || ![g.x, g.y, g.z].every(Number.isFinite)) return null;
+  const limit = (v, min, max) => Math.min(max, Math.max(min, v));
+  return { w: g.w, mag: clampInt(g.mag, 0, 999, 0), res: clampInt(g.res, 0, 999, 0), x: limit(g.x, -32, 32), y: limit(g.y, 0, 30), z: limit(g.z, -32, 32) };
+}
+
+function addDrop(match, gun) {
+  const d = { ...gun, id: ++match.dropId };
+  match.drops.set(d.id, d);
+  if (match.drops.size > 64) match.drops.delete(match.drops.keys().next().value);
+  return d;
+}
+
+const canCarry = (match, p) => !!match && match.phase !== "wait" && match.alive.has(p.id);
+const near = (p, g) => !p.pos || Math.hypot(p.pos.x - g.x, p.pos.z - g.z) < 4;
+// Konumu uymayan silah yok edilmez, oyuncunun bilinen konumuna bırakılır
+const placed = (p, g) => (near(p, g) ? g : { ...g, x: p.pos.x, z: p.pos.z });
+
+function dropOnDeath(room, who, msg) {
+  let guns = (Array.isArray(msg.guns) ? msg.guns.slice(0, 1) : []).map(cleanGun).filter(Boolean);
+  // ölen oyuncu son aldığı silahın onayını henüz görmediyse envanteri eskidir
+  if (who.got && msg.seq !== who.got.seq) {
+    // yeni alınan ana silahsa o düşer; tabancaysa yalnızca eldeki tek silah eski tabancaysa (ya da hiç yoksa)
+    if (!who.got.side || !guns.length || guns[0].w === who.got.out) guns = [cleanGun(who.got.gun)];
+  }
+  who.got = null;
+  for (const g of guns) broadcast(room, { t: "dropped", d: addDrop(room.match, g), by: who.id });
 }
 
 // Mesajdaki id bir botsa ve gönderen oda kurucusuysa bot adına, değilse kendi adına işler
@@ -242,7 +276,7 @@ const handlers = {
     if (me.id === room.hostId && !room.match && msg.settings) applySettings(room, msg.settings);
   },
   start(room, me) {
-    if (me.id === room.hostId && !startMatch(room)) {
+    if (me.id === room.hostId && !room.match && !startMatch(room)) {
       send(me.ws, { t: "notice", text: "İki takımda da en az bir oyuncu veya bot olmalı." });
     }
   },
@@ -255,6 +289,8 @@ const handlers = {
     } else if (match.phase === "buy") {
       match.alive.add(me.id);
       send(me.ws, buyMessage(room, true, Math.max(1, (match.buyEnds - Date.now()) / 1000)));
+    } else {
+      send(me.ws, { t: "drops", drops: [...match.drops.values()] });
     }
   },
   chat(room, me, msg) {
@@ -263,6 +299,7 @@ const handlers = {
   },
   state(room, me, msg, ws) {
     const who = actor(room, ws, msg.id);
+    if (msg.t === "state" && Number.isFinite(msg.x) && Number.isFinite(msg.z)) who.pos = { x: msg.x, z: msg.z };
     broadcast(room, { ...msg, id: who.id }, ws);
   },
   shot(room, me, msg, ws) {
@@ -296,11 +333,29 @@ const handlers = {
       name: cleanText(msg.name, 30),
     });
   },
+  drop(room, me, msg) {
+    const gun = cleanGun(msg.gun);
+    if (!canCarry(room.match, me) || !gun) return send(me.ws, { t: "drop_fail" });
+    broadcast(room, { t: "dropped", d: addDrop(room.match, placed(me, gun)), by: me.id });
+  },
+  // İlk gelen istek silahı alır; alma ve eldekini bırakma tek adımda yapılır
+  pickup(room, me, msg) {
+    const match = room.match;
+    const d = match && match.drops.get(msg.drop);
+    if (!d || !canCarry(match, me) || !near(me, d)) return send(me.ws, { t: "pickup_fail" });
+    match.drops.delete(d.id);
+    const gun = cleanGun(msg.swap);
+    const swap = gun ? addDrop(match, placed(me, gun)) : null;
+    me.got = { seq: (me.got ? me.got.seq : 0) + 1, gun: d, out: swap ? swap.w : null, side: !!msg.side };
+    broadcast(room, { t: "picked", d, swap, by: me.id, seq: me.got.seq });
+  },
   die(room, me, msg, ws) {
     const match = room.match;
-    if (!match || match.phase !== "live") return;
+    if (!match || (match.phase !== "live" && match.phase !== "end")) return;
     const who = actor(room, ws, msg.id);
     if (!match.alive.delete(who.id)) return;
+    dropOnDeath(room, who, msg);
+    if (match.phase !== "live") return; // tur bittikten sonra ulaşan ölüm: skor değişmez, silah yine düşer
     const killer = room.players.get(msg.by) || who;
     const stat = (id) => (match.stats[id] ||= { k: 0, d: 0, a: 0, h: 0 });
     stat(who.id).d++;

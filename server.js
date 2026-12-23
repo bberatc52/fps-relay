@@ -7,61 +7,300 @@ const server = http.createServer((req, res) => {
   res.end("OK");
 });
 
-const wss = new WebSocketServer({ server });
-const rooms = new Map(); // roomCode -> Set<ws>
+const wss = new WebSocketServer({ server, maxPayload: 4096 });
+const rooms = new Map(); // kod -> { code, hostId, nextId, settings, players: Map, match }
+
+const MODES = [1, 2, 3, 5, 10];
+const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
+const ROUND_END_MS = 3000;
+const MATCH_END_MS = 6000;
+const DEFAULTS = { mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false };
+
+function send(ws, msg) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+}
+
+function broadcast(room, msg, except) {
+  for (const p of room.players.values()) if (p.ws !== except) send(p.ws, msg);
+}
+
+function clampInt(v, min, max, fallback) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+function cleanText(v, max) {
+  return String(v || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, max);
+}
+
+const members = (room, team) => [...room.players.values()].filter((p) => p.team === team);
+const humans = (room) => [...room.players.values()].filter((p) => !p.bot);
+
+function newCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code;
+  do {
+    code = Array.from({ length: 5 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+  } while (rooms.has(code));
+  return code;
+}
+
+// Botlar açıksa boş slotları doldurur, kapalıysa hepsini kaldırır
+function fillBots(room) {
+  const size = room.settings.mode;
+  for (const team of [1, 2]) {
+    let list = members(room, team);
+    for (const bot of list.filter((p) => p.bot).reverse()) {
+      if (room.settings.bots && list.length <= size) break;
+      room.players.delete(bot.id);
+      list = list.filter((p) => p !== bot);
+    }
+    for (let n = list.length; room.settings.bots && n < size; n++) {
+      const id = room.nextId++;
+      room.players.set(id, { id, ws: null, bot: true, team, name: "Bot " + id });
+    }
+  }
+}
+
+function sendLobby(room) {
+  broadcast(room, {
+    t: "lobby",
+    code: room.code,
+    host: room.hostId,
+    settings: room.settings,
+    playing: !!room.match,
+    players: [...room.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, bot: p.bot })),
+  });
+}
+
+function stopMatch(room) {
+  if (!room.match) return;
+  clearTimeout(room.match.timer);
+  room.match = null;
+  for (const p of room.players.values()) p.entered = false;
+}
+
+function startMatch(room) {
+  if (room.match || !members(room, 1).length || !members(room, 2).length) return false;
+  room.match = { phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), buyEnds: 0, timer: null };
+  room.match.timer = setTimeout(() => startBuyPhase(room, true), ENTER_TIMEOUT_MS);
+  sendLobby(room);
+  return true;
+}
+
+function buyMessage(room, fresh, duration) {
+  const m = room.match;
+  return {
+    t: "buy_phase",
+    round: m.round,
+    duration,
+    fresh,
+    settings: room.settings,
+    score: m.score,
+    alive: [...m.alive],
+  };
+}
+
+function startBuyPhase(room, fresh) {
+  const match = room.match;
+  if (!match) return;
+  clearTimeout(match.timer);
+  if (fresh) {
+    match.round = 0;
+    match.score = { 1: 0, 2: 0 };
+  }
+  match.round++;
+  match.phase = "buy";
+  match.alive = new Set([...room.players.values()].filter((p) => p.bot || p.entered).map((p) => p.id));
+  const duration = room.settings.buyTime;
+  match.buyEnds = Date.now() + duration * 1000;
+  broadcast(room, buyMessage(room, fresh, duration));
+  match.timer = setTimeout(() => startRound(room), duration * 1000);
+}
+
+function startRound(room) {
+  const match = room.match;
+  if (!match) return;
+  match.phase = "live";
+  broadcast(room, { t: "round_start", round: match.round, score: match.score });
+  checkWipe(room);
+}
+
+function checkWipe(room) {
+  const match = room.match;
+  if (!match || match.phase !== "live") return; // aynı tur iki kez sayılmasın
+  const up = (team) => members(room, team).some((p) => match.alive.has(p.id));
+  const one = up(1);
+  const two = up(2);
+  if (one && two) return;
+  const winner = one ? 1 : 2;
+  match.score[winner]++;
+  match.phase = "end";
+  const over = match.score[winner] >= room.settings.limit;
+  broadcast(room, { t: "round_end", winner, round: match.round, score: match.score, over });
+  match.timer = setTimeout(() => startBuyPhase(room, over), over ? MATCH_END_MS : ROUND_END_MS);
+}
 
 function leave(ws) {
-  const code = ws.room;
-  if (!code) return;
-  const set = rooms.get(code);
+  const room = rooms.get(ws.room);
   ws.room = null;
-  if (!set) return;
-  set.delete(ws);
-  for (const peer of set) {
-    if (peer.readyState === 1) peer.send(JSON.stringify({ t: "peer_leave" }));
+  if (!room) return;
+  room.players.delete(ws.id);
+  const rest = humans(room);
+  if (!rest.length) {
+    stopMatch(room);
+    rooms.delete(room.code);
+    return;
   }
-  if (set.size === 0) rooms.delete(code);
+  if (room.hostId === ws.id) room.hostId = rest[0].id;
+  fillBots(room);
+  if (room.match && (!members(room, 1).length || !members(room, 2).length)) {
+    stopMatch(room);
+    broadcast(room, { t: "abort" });
+  }
+  sendLobby(room);
+  if (room.match && room.match.phase === "wait" && rest.every((p) => p.entered)) startBuyPhase(room, true);
+  else checkWipe(room);
 }
+
+function addHuman(room, ws, name) {
+  const size = room.settings.mode;
+  const count = (team) => members(room, team).filter((p) => !p.bot).length;
+  const team = count(1) <= count(2) ? 1 : 2;
+  if (count(team) >= size) return send(ws, { t: "error", text: "Oda dolu." });
+  const id = room.nextId++;
+  const bot = members(room, team).find((p) => p.bot);
+  if (bot && members(room, team).length >= size) room.players.delete(bot.id);
+  room.players.set(id, { id, ws, name, team, bot: false, entered: false });
+  ws.room = room.code;
+  ws.id = id;
+  if (!room.hostId) room.hostId = id;
+  fillBots(room);
+  send(ws, { t: "joined", id });
+  sendLobby(room);
+}
+
+function applySettings(room, s) {
+  const old = room.settings;
+  const mode = MODES.includes(Number(s.mode)) ? Number(s.mode) : old.mode;
+  const fits = [1, 2].every((team) => members(room, team).filter((p) => !p.bot).length <= mode);
+  room.settings = {
+    mode: fits ? mode : old.mode,
+    limit: clampInt(s.limit, 1, 50, old.limit),
+    money: clampInt(s.money, 0, 9000, old.money),
+    buyTime: clampInt(s.buyTime, 3, 60, old.buyTime),
+    hp: clampInt(s.hp, 1, 500, old.hp),
+    ff: !!s.ff,
+    barrier: !!s.barrier,
+    bots: !!s.bots,
+  };
+  fillBots(room);
+  sendLobby(room);
+}
+
+// Mesajdaki id bir botsa ve gönderen oda kurucusuysa bot adına, değilse kendi adına işler
+function actor(room, ws, id) {
+  const p = room.players.get(id);
+  return p && p.bot && ws.id === room.hostId ? p : room.players.get(ws.id);
+}
+
+const handlers = {
+  team(room, me, msg) {
+    const team = msg.team === 2 ? 2 : 1;
+    if (room.match || me.team === team) return;
+    if (members(room, team).filter((p) => !p.bot).length >= room.settings.mode) return;
+    me.team = team;
+    fillBots(room);
+    sendLobby(room);
+  },
+  settings(room, me, msg) {
+    if (me.id === room.hostId && !room.match && msg.settings) applySettings(room, msg.settings);
+  },
+  start(room, me) {
+    if (me.id === room.hostId && !startMatch(room)) {
+      send(me.ws, { t: "notice", text: "İki takımda da en az bir oyuncu veya bot olmalı." });
+    }
+  },
+  enter(room, me) {
+    const match = room.match;
+    if (!match || me.entered) return;
+    me.entered = true;
+    if (match.phase === "wait") {
+      if (humans(room).every((p) => p.entered)) startBuyPhase(room, true);
+    } else if (match.phase === "buy") {
+      match.alive.add(me.id);
+      send(me.ws, buyMessage(room, true, Math.max(1, (match.buyEnds - Date.now()) / 1000)));
+    }
+  },
+  chat(room, me, msg) {
+    const text = cleanText(msg.text, 80);
+    if (text) broadcast(room, { t: "chat", name: me.name, team: me.team, text });
+  },
+  state(room, me, msg, ws) {
+    const who = actor(room, ws, msg.id);
+    broadcast(room, { ...msg, id: who.id }, ws);
+  },
+  shot(room, me, msg, ws) {
+    handlers.state(room, me, msg, ws);
+  },
+  nade(room, me, msg, ws) {
+    handlers.state(room, me, msg, ws);
+  },
+  hit(room, me, msg, ws) {
+    const match = room.match;
+    if (!match || match.phase !== "live") return;
+    const from = actor(room, ws, msg.from);
+    const to = room.players.get(msg.to);
+    const dmg = Number(msg.dmg);
+    if (!to || !match.alive.has(to.id) || !match.alive.has(from.id) || !Number.isFinite(dmg)) return;
+    if (to !== from && to.team === from.team && !room.settings.ff) return;
+    const owner = to.bot ? room.players.get(room.hostId) : to;
+    send(owner.ws, {
+      t: "hit",
+      from: from.id,
+      to: to.id,
+      dmg: Math.min(1000, Math.max(0, dmg)),
+      head: !!msg.head,
+      name: cleanText(msg.name, 30),
+    });
+  },
+  die(room, me, msg, ws) {
+    const match = room.match;
+    if (!match || match.phase !== "live") return;
+    const who = actor(room, ws, msg.id);
+    if (!match.alive.delete(who.id)) return;
+    const killer = room.players.get(msg.by) || who;
+    broadcast(room, { t: "kill", id: who.id, by: killer.id, name: cleanText(msg.name, 30), head: !!msg.head });
+    checkWipe(room);
+  },
+};
 
 wss.on("connection", (ws) => {
   ws.on("message", (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || typeof msg !== "object") return;
 
-    if (msg.t === "join") {
-      const code = String(msg.room || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
-      if (code.length < 4) return;
+    if (msg.t === "create" || msg.t === "join") {
+      const name = cleanText(msg.name, 16);
+      if (!name) return send(ws, { t: "error", text: "İsim zorunlu." });
       leave(ws);
-
-      const set = rooms.get(code) || new Set();
-      if (set.size >= 2) {
-        ws.send(JSON.stringify({ t: "full" }));
-        return;
+      let room;
+      if (msg.t === "create") {
+        const code = newCode();
+        room = { code, hostId: 0, nextId: 1, settings: { ...DEFAULTS }, players: new Map(), match: null };
+        rooms.set(code, room);
+      } else {
+        room = rooms.get(String(msg.room || "").toUpperCase());
+        if (!room) return send(ws, { t: "error", text: "Oda bulunamadı." });
       }
-
-      const hadPeer = set.size === 1;
-      set.add(ws);
-      rooms.set(code, set);
-      ws.room = code;
-      ws.slot = hadPeer ? 2 : 1;
-
-      ws.send(JSON.stringify({ t: "joined", slot: ws.slot, peer: hadPeer }));
-      for (const peer of set) {
-        if (peer !== ws && peer.readyState === 1) {
-          peer.send(JSON.stringify({ t: "peer_join" }));
-        }
-      }
+      addHuman(room, ws, name);
       return;
     }
 
-    if (!ws.room) return;
-    const set = rooms.get(ws.room);
-    if (!set) return;
-    for (const peer of set) {
-      if (peer !== ws && peer.readyState === 1) {
-        peer.send(JSON.stringify(msg));
-      }
-    }
+    const room = rooms.get(ws.room);
+    if (!room || !Object.hasOwn(handlers, msg.t)) return;
+    handlers[msg.t](room, room.players.get(ws.id), msg, ws);
   });
 
   ws.on("close", () => leave(ws));

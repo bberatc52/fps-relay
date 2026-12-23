@@ -13,7 +13,8 @@ const rooms = new Map(); // kod -> { code, public, hostId, nextId, settings, pla
 const MODES = [1, 2, 3, 5, 10];
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
-const MATCH_END_MS = 6000;
+// Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
+const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die"]);
 const DEFAULTS = { mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false };
 
 function send(ws, msg) {
@@ -88,6 +89,8 @@ function sendLobby(room) {
     host: room.hostId,
     settings: room.settings,
     playing: !!room.match,
+    over: room.match?.phase === "over",
+    mid: room.matchSeq,
     public: room.public,
     players: [...room.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, bot: p.bot })),
   });
@@ -101,18 +104,44 @@ function stopMatch(room) {
   for (const p of room.players.values()) p.entered = false;
 }
 
+// Her maç yepyeni bir nesnedir: önceki maçtan hiçbir alan taşınmaz. Oda, takımlar ve ayarlar kalır.
 function startMatch(room) {
-  if (room.match || !members(room, 1).length || !members(room, 2).length) return false;
-  room.match = { phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), drops: new Map(), dropId: 0, buyEnds: 0, timer: null };
-  room.match.timer = setTimeout(() => startBuyPhase(room, true), ENTER_TIMEOUT_MS);
+  if ((room.match && room.match.phase !== "over") || !members(room, 1).length || !members(room, 2).length) return false;
+  if (room.match) clearTimeout(room.match.timer);
+  room.match = { id: ++room.matchSeq, phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), drops: new Map(), dropId: 0, buyEnds: 0, result: null, timer: null };
+  for (const p of room.players.values()) {
+    p.got = null;
+    p.pos = null;
+  }
+  // oyundaki oyuncular "entered" kalır; herkes içerideyse beklemeden başlar
   sendLobby(room);
+  if (humans(room).every((p) => p.entered)) startBuyPhase(room, true);
+  else room.match.timer = setTimeout(() => startBuyPhase(room, true), ENTER_TIMEOUT_MS);
   return true;
 }
+
+function matchResult(room, winner) {
+  const m = room.match;
+  const players = [...room.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, bot: p.bot, k: 0, d: 0, a: 0, h: 0, ...m.stats[p.id] }));
+  // MVP kazanan takımdan: öldürme*2 + asist, eşitlikte az ölüm, sonra kafa vuruşu
+  const points = (p) => p.k * 2 + p.a;
+  const mvp = players.filter((p) => p.team === winner).sort((x, y) => points(y) - points(x) || x.d - y.d || y.h - x.h || x.id - y.id)[0] || null;
+  return { winner, score: { ...m.score }, players, mvp };
+}
+
+const matchEndMessage = (room) => ({
+  t: "match_end",
+  mid: room.match.id,
+  round: room.match.round,
+  result: room.match.result,
+  drops: [...room.match.drops.values()],
+});
 
 function buyMessage(room, fresh, duration) {
   const m = room.match;
   return {
     t: "buy_phase",
+    mid: m.id,
     round: m.round,
     duration,
     fresh,
@@ -126,13 +155,8 @@ function buyMessage(room, fresh, duration) {
 
 function startBuyPhase(room, fresh) {
   const match = room.match;
-  if (!match) return;
+  if (!match || match.phase === "over") return;
   clearTimeout(match.timer);
-  if (fresh) {
-    match.round = 0;
-    match.score = { 1: 0, 2: 0 };
-    match.stats = {};
-  }
   match.damage.clear(); // asist kayıtları tur başına
   match.drops.clear();
   for (const p of room.players.values()) p.got = null;
@@ -162,10 +186,18 @@ function checkWipe(room) {
   if (one && two) return;
   const winner = one ? 1 : 2;
   match.score[winner]++;
+  clearTimeout(match.timer);
+  if (match.score[winner] >= room.settings.limit) {
+    // Kilit: zamanlayıcı kurulmaz, yeni maç yalnızca next_match ile başlar
+    match.phase = "over";
+    match.result = matchResult(room, winner);
+    broadcast(room, matchEndMessage(room));
+    publishRooms();
+    return;
+  }
   match.phase = "end";
-  const over = match.score[winner] >= room.settings.limit;
-  broadcast(room, { t: "round_end", winner, round: match.round, score: match.score, over });
-  match.timer = setTimeout(() => startBuyPhase(room, over), over ? MATCH_END_MS : ROUND_END_MS);
+  broadcast(room, { t: "round_end", winner, round: match.round, score: match.score });
+  match.timer = setTimeout(() => startBuyPhase(room, false), ROUND_END_MS);
 }
 
 function leave(ws) {
@@ -206,6 +238,7 @@ function addHuman(room, ws, name) {
   fillBots(room);
   send(ws, { t: "joined", id });
   sendLobby(room);
+  if (room.match?.phase === "over") send(ws, matchEndMessage(room));
   checkWipe(room); // yerine girilen bot takımın son hayattakisi olabilir
 }
 
@@ -280,11 +313,18 @@ const handlers = {
       send(me.ws, { t: "notice", text: "İki takımda da en az bir oyuncu veya bot olmalı." });
     }
   },
+  next_match(room, me, msg) {
+    // mid eşleşmesi çift tıklamayı ve gecikmiş isteği eler
+    if (me.id !== room.hostId || room.match?.phase !== "over" || msg.mid !== room.match.id) return;
+    if (!startMatch(room)) send(me.ws, { t: "notice", text: "İki takımda da en az bir oyuncu veya bot olmalı." });
+  },
   enter(room, me) {
     const match = room.match;
     if (!match || me.entered) return;
     me.entered = true;
-    if (match.phase === "wait") {
+    if (match.phase === "over") {
+      send(me.ws, matchEndMessage(room));
+    } else if (match.phase === "wait") {
       if (humans(room).every((p) => p.entered)) startBuyPhase(room, true);
     } else if (match.phase === "buy") {
       match.alive.add(me.id);
@@ -391,7 +431,7 @@ wss.on("connection", (ws) => {
       let room;
       if (msg.t === "create") {
         const code = newCode();
-        room = { code, public: msg.public !== false, hostId: 0, nextId: 1, settings: { ...DEFAULTS }, players: new Map(), match: null };
+        room = { code, public: msg.public !== false, hostId: 0, nextId: 1, settings: { ...DEFAULTS }, players: new Map(), match: null, matchSeq: 0 };
         rooms.set(code, room);
       } else {
         room = rooms.get(String(msg.room || "").toUpperCase());
@@ -403,6 +443,14 @@ wss.on("connection", (ws) => {
 
     const room = rooms.get(ws.room);
     if (!room || !Object.hasOwn(handlers, msg.t)) return;
+    if (IN_MATCH.has(msg.t)) {
+      const match = room.match;
+      // eski maçtan gecikmiş mesaj ya da kilitli maç
+      if (!match || msg.mid !== match.id || (match.phase === "over" && msg.t !== "state")) {
+        if (msg.t === "drop" || msg.t === "pickup") send(ws, { t: msg.t + "_fail" });
+        return;
+      }
+    }
     handlers[msg.t](room, room.players.get(ws.id), msg, ws);
   });
 

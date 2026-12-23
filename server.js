@@ -8,11 +8,11 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
-const rooms = new Map(); // kod -> { code, hostId, nextId, settings, players: Map, match }
+const rooms = new Map(); // kod -> { code, public, hostId, nextId, settings, players: Map, match }
 
 const MODES = [1, 2, 3, 5, 10];
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
-const ROUND_END_MS = 3000;
+const ROUND_END_MS = 5000;
 const MATCH_END_MS = 6000;
 const DEFAULTS = { mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false };
 
@@ -45,6 +45,25 @@ function newCode() {
   return code;
 }
 
+// Yalnızca public odalar; doluluk gerçek oyuncu sayısıdır (botlar yerini oyunculara bırakır)
+function roomList() {
+  return [...rooms.values()]
+    .filter((r) => r.public)
+    .map((r) => ({ code: r.code, mode: r.settings.mode, count: humans(r).length, max: r.settings.mode * 2, playing: !!r.match }));
+}
+
+const sendRooms = (ws) => send(ws, { t: "rooms", rooms: roomList() });
+
+// Arka arkaya gelen değişiklikleri tek mesajda toplar; yalnızca odada olmayanlara gider
+let listTimer = null;
+function publishRooms() {
+  if (listTimer) return;
+  listTimer = setTimeout(() => {
+    listTimer = null;
+    for (const ws of wss.clients) if (!ws.room) sendRooms(ws);
+  }, 100);
+}
+
 // Botlar açıksa boş slotları doldurur, kapalıysa hepsini kaldırır
 function fillBots(room) {
   const size = room.settings.mode;
@@ -69,8 +88,10 @@ function sendLobby(room) {
     host: room.hostId,
     settings: room.settings,
     playing: !!room.match,
+    public: room.public,
     players: [...room.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, bot: p.bot })),
   });
+  publishRooms(); // katılma, ayrılma, ayar ve maç durumu değişiklikleri buradan geçer
 }
 
 function stopMatch(room) {
@@ -82,7 +103,7 @@ function stopMatch(room) {
 
 function startMatch(room) {
   if (room.match || !members(room, 1).length || !members(room, 2).length) return false;
-  room.match = { phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), buyEnds: 0, timer: null };
+  room.match = { phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), buyEnds: 0, timer: null };
   room.match.timer = setTimeout(() => startBuyPhase(room, true), ENTER_TIMEOUT_MS);
   sendLobby(room);
   return true;
@@ -98,6 +119,7 @@ function buyMessage(room, fresh, duration) {
     settings: room.settings,
     score: m.score,
     alive: [...m.alive],
+    stats: m.stats,
   };
 }
 
@@ -108,7 +130,9 @@ function startBuyPhase(room, fresh) {
   if (fresh) {
     match.round = 0;
     match.score = { 1: 0, 2: 0 };
+    match.stats = {};
   }
+  match.damage.clear(); // asist kayıtları tur başına
   match.round++;
   match.phase = "buy";
   match.alive = new Set([...room.players.values()].filter((p) => p.bot || p.entered).map((p) => p.id));
@@ -150,6 +174,7 @@ function leave(ws) {
   if (!rest.length) {
     stopMatch(room);
     rooms.delete(room.code);
+    publishRooms();
     return;
   }
   if (room.hostId === ws.id) room.hostId = rest[0].id;
@@ -241,10 +266,13 @@ const handlers = {
     broadcast(room, { ...msg, id: who.id }, ws);
   },
   shot(room, me, msg, ws) {
+    // Ölüler (izleyiciler) ateş edemez
+    const match = room.match;
+    if (match && match.phase === "live" && !match.alive.has(actor(room, ws, msg.id).id)) return;
     handlers.state(room, me, msg, ws);
   },
   nade(room, me, msg, ws) {
-    handlers.state(room, me, msg, ws);
+    handlers.shot(room, me, msg, ws);
   },
   hit(room, me, msg, ws) {
     const match = room.match;
@@ -254,6 +282,10 @@ const handlers = {
     const dmg = Number(msg.dmg);
     if (!to || !match.alive.has(to.id) || !match.alive.has(from.id) || !Number.isFinite(dmg)) return;
     if (to !== from && to.team === from.team && !room.settings.ff) return;
+    if (to.team !== from.team && dmg > 0) {
+      if (!match.damage.has(to.id)) match.damage.set(to.id, new Set());
+      match.damage.get(to.id).add(from.id);
+    }
     const owner = to.bot ? room.players.get(room.hostId) : to;
     send(owner.ws, {
       t: "hit",
@@ -270,16 +302,32 @@ const handlers = {
     const who = actor(room, ws, msg.id);
     if (!match.alive.delete(who.id)) return;
     const killer = room.players.get(msg.by) || who;
-    broadcast(room, { t: "kill", id: who.id, by: killer.id, name: cleanText(msg.name, 30), head: !!msg.head });
+    const stat = (id) => (match.stats[id] ||= { k: 0, d: 0, a: 0, h: 0 });
+    stat(who.id).d++;
+    if (killer.team !== who.team) {
+      stat(killer.id).k++;
+      if (msg.head) stat(killer.id).h++;
+    }
+    for (const id of match.damage.get(who.id) || []) {
+      const helper = room.players.get(id);
+      if (helper && id !== killer.id && helper.team !== who.team) stat(id).a++;
+    }
+    broadcast(room, { t: "kill", stats: match.stats, id: who.id, by: killer.id, name: cleanText(msg.name, 30), head: !!msg.head });
     checkWipe(room);
   },
 };
 
 wss.on("connection", (ws) => {
+  ws.alive = true;
+  ws.on("pong", () => { ws.alive = true; });
+  // dinleyici olmazsa büyük/bozuk bir paket tüm sunucuyu düşürür
+  ws.on("error", (err) => console.warn("Bağlantı hatası:", err.message));
   ws.on("message", (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (!msg || typeof msg !== "object") return;
+
+    if (msg.t === "list_rooms") return sendRooms(ws);
 
     if (msg.t === "create" || msg.t === "join") {
       const name = cleanText(msg.name, 16);
@@ -288,7 +336,7 @@ wss.on("connection", (ws) => {
       let room;
       if (msg.t === "create") {
         const code = newCode();
-        room = { code, hostId: 0, nextId: 1, settings: { ...DEFAULTS }, players: new Map(), match: null };
+        room = { code, public: msg.public !== false, hostId: 0, nextId: 1, settings: { ...DEFAULTS }, players: new Map(), match: null };
         rooms.set(code, room);
       } else {
         room = rooms.get(String(msg.room || "").toUpperCase());
@@ -305,5 +353,15 @@ wss.on("connection", (ws) => {
 
   ws.on("close", () => leave(ws));
 });
+
+// Sessizce kopan bağlantılar odada hayalet oyuncu bırakmasın
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.alive) { ws.terminate(); continue; }
+    ws.alive = false;
+    ws.ping();
+  }
+}, 30000);
+wss.on("close", () => clearInterval(heartbeat));
 
 server.listen(PORT, () => console.log("Relay listening on", PORT));

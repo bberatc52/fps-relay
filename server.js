@@ -306,6 +306,8 @@ function addDrop(match, gun) {
 
 const canCarry = (match, p) => !!match && match.phase !== "wait" && match.alive.has(p.id);
 const near = (p, g) => !p.pos || Math.hypot(p.pos.x - g.x, p.pos.z - g.z) < 4;
+// Kule güvertesindeki (y=3.6) silah aşağıdan, yerdeki silah yukarıdan alınamaz; pay ağ gecikmesi için
+const sameLevel = (p, g) => !Number.isFinite(p.pos?.y) || Math.abs(p.pos.y - g.y) < 2.5;
 // Konumu uymayan silah yok edilmez, oyuncunun bilinen konumuna bırakılır
 const placed = (p, g) => (near(p, g) ? g : { ...g, x: p.pos.x, z: p.pos.z });
 
@@ -372,7 +374,7 @@ const handlers = {
   state(room, me, msg, ws) {
     const who = actor(room, ws, msg.id);
     if (!who) return;
-    if (msg.t === "state" && Number.isFinite(msg.x) && Number.isFinite(msg.z)) who.pos = { x: msg.x, z: msg.z };
+    if (msg.t === "state" && Number.isFinite(msg.x) && Number.isFinite(msg.z)) who.pos = { x: msg.x, y: msg.y, z: msg.z };
     broadcast(room, { ...msg, id: who.id }, ws);
   },
   shot(room, me, msg, ws) {
@@ -421,7 +423,7 @@ const handlers = {
     // bot bu arada odadan çıktıysa silah kurucuya yazılmasın
     if (!who) return;
     const d = match && match.drops.get(msg.drop);
-    if (!d || !canCarry(match, who) || !near(who, d)) return send(ws, { t: "pickup_fail", ...(who.bot && { id: who.id, drop: msg.drop }) });
+    if (!d || !canCarry(match, who) || !near(who, d) || !sameLevel(who, d)) return send(ws, { t: "pickup_fail", ...(who.bot && { id: who.id, drop: msg.drop }) });
     match.drops.delete(d.id);
     const gun = cleanGun(msg.swap, room.settings.map);
     const swap = gun ? addDrop(match, placed(who, gun)) : null;

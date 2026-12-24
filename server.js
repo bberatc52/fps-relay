@@ -12,11 +12,13 @@ const rooms = new Map(); // kod -> { code, public, hostId, nextId, settings, pla
 
 const MODES = [1, 2, 3, 5, 10];
 const DIFFS = ["easy", "normal", "hard"];
+const MAPS = ["arena", "kasbah", "ucurum"]; // ilk harita varsayılan
+const MAP_HALF = { kasbah: 40, ucurum: 40 }; // yarı genişlik; yazılmayan haritalar 32 (index.html MAPS.half ile aynı olmalı)
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
 const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die"]);
-const DEFAULTS = { mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
+const DEFAULTS = { map: MAPS[0], mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
 
 function send(ws, msg) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
@@ -51,7 +53,7 @@ function newCode() {
 function roomList() {
   return [...rooms.values()]
     .filter((r) => r.public)
-    .map((r) => ({ code: r.code, mode: r.settings.mode, count: humans(r).length, max: r.settings.mode * 2, playing: !!r.match }));
+    .map((r) => ({ code: r.code, map: r.settings.map, mode: r.settings.mode, count: humans(r).length, max: r.settings.mode * 2, playing: !!r.match }));
 }
 
 const sendRooms = (ws) => send(ws, { t: "rooms", rooms: roomList() });
@@ -251,6 +253,8 @@ function addHuman(room, ws, name) {
   const count = (team) => members(room, team).filter((p) => !p.bot).length;
   const team = count(1) <= count(2) ? 1 : 2;
   if (count(team) >= size) return send(ws, { t: "error", text: "Oda dolu." });
+  // eski sayfa bu haritayı çizemez: farklı geometride oynamasın
+  if (!ws.maps.includes(room.settings.map)) return send(ws, { t: "error", text: "Bu odanın haritası için sayfayı yenile." });
   const id = room.nextId++;
   room.players.set(id, { id, ws, name, team, bot: false, entered: false });
   ws.room = room.code;
@@ -267,7 +271,10 @@ function applySettings(room, s) {
   const old = room.settings;
   const mode = MODES.includes(Number(s.mode)) ? Number(s.mode) : old.mode;
   const fits = [1, 2].every((team) => members(room, team).filter((p) => !p.bot).length <= mode);
+  // harita ancak odadaki herkes destekliyorsa değişir
+  const mapOk = MAPS.includes(s.map) && humans(room).every((p) => p.ws.maps.includes(s.map));
   room.settings = {
+    map: mapOk ? s.map : old.map,
     mode: fits ? mode : old.mode,
     limit: clampInt(s.limit, 1, 50, old.limit),
     money: clampInt(s.money, 0, 9000, old.money),
@@ -283,10 +290,11 @@ function applySettings(room, s) {
 }
 
 // Yerdeki silahların tek doğru kaynağı sunucudur
-function cleanGun(g) {
+function cleanGun(g, map) {
+  const half = MAP_HALF[map] || 32;
   if (!g || !Number.isInteger(g.w) || g.w < 0 || g.w > 63 || ![g.x, g.y, g.z].every(Number.isFinite)) return null;
   const limit = (v, min, max) => Math.min(max, Math.max(min, v));
-  return { w: g.w, mag: clampInt(g.mag, 0, 999, 0), res: clampInt(g.res, 0, 999, 0), x: limit(g.x, -32, 32), y: limit(g.y, 0, 30), z: limit(g.z, -32, 32) };
+  return { w: g.w, mag: clampInt(g.mag, 0, 999, 0), res: clampInt(g.res, 0, 999, 0), x: limit(g.x, -half, half), y: limit(g.y, 0, 30), z: limit(g.z, -half, half) };
 }
 
 function addDrop(match, gun) {
@@ -302,11 +310,11 @@ const near = (p, g) => !p.pos || Math.hypot(p.pos.x - g.x, p.pos.z - g.z) < 4;
 const placed = (p, g) => (near(p, g) ? g : { ...g, x: p.pos.x, z: p.pos.z });
 
 function dropOnDeath(room, who, msg) {
-  let guns = (Array.isArray(msg.guns) ? msg.guns.slice(0, 1) : []).map(cleanGun).filter(Boolean);
+  let guns = (Array.isArray(msg.guns) ? msg.guns.slice(0, 1) : []).map((g) => cleanGun(g, room.settings.map)).filter(Boolean);
   // ölen oyuncu son aldığı silahın onayını henüz görmediyse envanteri eskidir
   if (who.got && msg.seq !== who.got.seq) {
     // yeni alınan ana silahsa o düşer; tabancaysa yalnızca eldeki tek silah eski tabancaysa (ya da hiç yoksa)
-    if (!who.got.side || !guns.length || guns[0].w === who.got.out) guns = [cleanGun(who.got.gun)];
+    if (!who.got.side || !guns.length || guns[0].w === who.got.out) guns = [cleanGun(who.got.gun, room.settings.map)];
   }
   who.got = null;
   for (const g of guns) broadcast(room, { t: "dropped", d: addDrop(room.match, g), by: who.id });
@@ -399,7 +407,7 @@ const handlers = {
     });
   },
   drop(room, me, msg) {
-    const gun = cleanGun(msg.gun);
+    const gun = cleanGun(msg.gun, room.settings.map);
     if (!canCarry(room.match, me) || !gun) return send(me.ws, { t: "drop_fail" });
     broadcast(room, { t: "dropped", d: addDrop(room.match, placed(me, gun)), by: me.id });
   },
@@ -412,7 +420,7 @@ const handlers = {
     const d = match && match.drops.get(msg.drop);
     if (!d || !canCarry(match, who) || !near(who, d)) return send(ws, { t: "pickup_fail", ...(who.bot && { id: who.id, drop: msg.drop }) });
     match.drops.delete(d.id);
-    const gun = cleanGun(msg.swap);
+    const gun = cleanGun(msg.swap, room.settings.map);
     const swap = gun ? addDrop(match, placed(who, gun)) : null;
     who.got = { seq: (who.got ? who.got.seq : 0) + 1, gun: d, out: swap ? swap.w : null, side: !!msg.side };
     broadcast(room, { t: "picked", d, swap, by: who.id, seq: who.got.seq });
@@ -456,10 +464,12 @@ wss.on("connection", (ws) => {
       const name = cleanText(msg.name, 16);
       if (!name) return send(ws, { t: "error", text: "İsim zorunlu." });
       leave(ws);
+      // harita listesi göndermeyen eski istemciler yalnızca ilk haritayı bilir
+      ws.maps = Array.isArray(msg.maps) ? MAPS.filter((m) => msg.maps.includes(m)) : [MAPS[0]];
       let room;
       if (msg.t === "create") {
         const code = newCode();
-        room = { code, public: msg.public !== false, hostId: 0, nextId: 1, settings: { ...DEFAULTS }, players: new Map(), match: null, matchSeq: 0 };
+        room = { code, public: msg.public !== false, hostId: 0, nextId: 1, settings: { ...DEFAULTS, map: ws.maps.includes(msg.map) ? msg.map : MAPS[0] }, players: new Map(), match: null, matchSeq: 0 };
         rooms.set(code, room);
       } else {
         room = rooms.get(String(msg.room || "").toUpperCase());

@@ -339,7 +339,9 @@ const handlers = {
     sendLobby(room);
   },
   settings(room, me, msg) {
-    if (me.id === room.hostId && !room.match && msg.settings) applySettings(room, msg.settings);
+    // maç bittikten sonra da (sonraki maç ekranı) kurucu ayar değiştirebilir
+    const open = !room.match || room.match.phase === "over";
+    if (me.id === room.hostId && open && msg.settings) applySettings(room, msg.settings);
   },
   start(room, me) {
     if (me.id === room.hostId && !room.match && !startMatch(room)) {

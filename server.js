@@ -4,7 +4,7 @@ const { WebSocketServer } = require("ws");
 const PORT = process.env.PORT || 3000;
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("OK - silah isteme v2");
+  res.end("OK");
 });
 
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
@@ -17,7 +17,7 @@ const MAP_HALF = { kasbah: 40, ucurum: 40 }; // yarı genişlik; yazılmayan har
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
-const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift"]);
+const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift", "refund"]);
 const DEFAULTS = { map: MAPS[0], mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
 
 function send(ws, msg) {
@@ -124,7 +124,7 @@ function stopMatch(room) {
 function startMatch(room) {
   if ((room.match && room.match.phase !== "over") || !members(room, 1).length || !members(room, 2).length) return false;
   if (room.match) clearTimeout(room.match.timer);
-  room.match = { id: ++room.matchSeq, phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), drops: new Map(), dropId: 0, requests: new Map(), buyEnds: 0, result: null, timer: null };
+  room.match = { id: ++room.matchSeq, phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), drops: new Map(), dropId: 0, requests: new Map(), gifts: [], buyEnds: 0, result: null, timer: null };
   for (const p of room.players.values()) {
     p.got = null;
     p.pos = null;
@@ -184,6 +184,7 @@ function startBuyPhase(room, fresh) {
   match.damage.clear(); // asist kayıtları tur başına
   match.drops.clear();
   match.requests.clear(); // silah istekleri satın alma aşamasına özeldir
+  match.gifts = [];
   for (const p of room.players.values()) p.got = null;
   match.round++;
   match.phase = "buy";
@@ -328,6 +329,12 @@ function toTeam(room, team, msg) {
   for (const p of room.players.values()) if (p.team === team || p.id === room.hostId) send(p.ws, msg);
 }
 
+// hediye silahın kaydını çıkarır (satıldı ya da yere düştü); yoksa undefined
+function takeGift(match, to, w, from) {
+  const i = match.gifts.findIndex((g) => g.to === to && g.w === w && (from === undefined || g.from === from));
+  return i < 0 ? undefined : match.gifts.splice(i, 1)[0];
+}
+
 // id yoksa gönderenin kendisi; varsa gönderenin kendi id'si ya da (kurucu için) bir bot olmalı.
 // Aksi halde null: silinmiş botun gecikmiş mesajı gönderene yazılmasın
 function actor(room, ws, id) {
@@ -422,6 +429,7 @@ const handlers = {
   drop(room, me, msg) {
     const gun = cleanGun(msg.gun, room.settings.map);
     if (!canCarry(room.match, me) || !gun) return send(me.ws, { t: "drop_fail" });
+    takeGift(room.match, me.id, gun.w); // yere düşen hediye artık satılamaz
     broadcast(room, { t: "dropped", d: addDrop(room.match, placed(me, gun)), by: me.id });
   },
   // İlk gelen istek silahı alır; alma ve eldekini bırakma tek adımda yapılır
@@ -435,6 +443,7 @@ const handlers = {
     match.drops.delete(d.id);
     const gun = cleanGun(msg.swap, room.settings.map);
     const swap = gun ? addDrop(match, placed(who, gun)) : null;
+    if (swap) takeGift(match, who.id, swap.w);
     who.got = { seq: (who.got ? who.got.seq : 0) + 1, gun: d, out: swap ? swap.w : null, side: !!msg.side };
     broadcast(room, { t: "picked", d, swap, by: who.id, seq: who.got.seq });
   },
@@ -455,7 +464,14 @@ const handlers = {
       return send(ws, { t: "gift_fail", ...(who.bot && { id: who.id }) });
     }
     match.requests.delete(to.id);
+    match.gifts.push({ from: who.id, to: to.id, w: msg.w });
     toTeam(room, who.team, { t: "gift", from: who.id, to: to.id, w: msg.w });
+  },
+  // hediye silah satıldı: parası alan kişiye döner
+  refund(room, me, msg) {
+    const match = room.match;
+    if (!match || match.phase !== "buy" || !takeGift(match, me.id, msg.w, msg.to)) return;
+    toTeam(room, me.team, { t: "refund", from: msg.to, by: me.id, w: msg.w });
   },
   die(room, me, msg, ws) {
     const match = room.match;

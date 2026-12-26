@@ -16,11 +16,12 @@ const MAPS = ["arena", "kasbah", "ucurum"]; // ilk harita varsayılan
 const MAP_HALF = { kasbah: 40, ucurum: 40 }; // yarı genişlik; yazılmayan haritalar 32 (index.html MAPS.half ile aynı olmalı)
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
-const ROUND_TIME_MS = Number(process.env.ROUND_TIME_MS) || 120000; // tur süre sınırı
+// tur süresi moda göre (saniye)
+const roundTimeMs = (mode) => Number(process.env.ROUND_TIME_MS) || ({ 1: 60, 2: 90, 3: 120, 5: 150, 10: 180 })[mode] * 1000;
 const MAX_ARMOR = 50; // index.html'deki en yüksek zırh
 const DIE_GRACE_MS = 2000; // ölümcül hasardan sonra istemcinin "die" göndermesi için süre
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
-const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift", "refund"]);
+const IN_MATCH = new Set(["loadout", "state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift", "refund"]);
 const DEFAULTS = { map: MAPS[0], mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
 
 // Silah sınırları: [taban hasar, atış aralığı (sn), saçma, mesafe düşüşü]. index.html'deki BALANCE ile aynı tutulmalı!
@@ -36,7 +37,8 @@ const KNIFE_NAME = "COMMANDO KNIFE";
 const KNIFE_RATE = 0.45;
 const KNIFE_RANGE = 6; // 2.4 m erişim + gövde + gecikme payı
 const NADE_NAME = "EL BOMBASI";
-const NADE_WINDOW_MS = 6000;
+const NADE_MIN_MS = 1200; // fitil: bot 1.7, oyuncu 2.2 sn; daha erken patlama olamaz
+const NADE_WINDOW_MS = 5000;
 const RATE_SLACK_MS = 800; // ağda yığılıp birlikte gelen paketler için pay
 const LAG_DIST = 4; // konum gecikmesi payı (m)
 
@@ -46,7 +48,7 @@ function maxDamage(match, from, to, msg) {
   const now = Date.now();
   if (msg.name === NADE_NAME) {
     // önce bomba atılmış olmalı; her bomba her hedefe bir kez hasar verir
-    const nade = (match.nades.get(from.id) || []).find((n) => now - n.at < NADE_WINDOW_MS && !n.hit.has(to.id));
+    const nade = (match.nades.get(from.id) || []).find((n) => now - n.at >= NADE_MIN_MS && now - n.at < NADE_WINDOW_MS && !n.hit.has(to.id));
     if (!nade) return 0;
     nade.hit.add(to.id);
     return 100;
@@ -72,6 +74,53 @@ function maxDamage(match, from, to, msg) {
   if (next - now > RATE_SLACK_MS) return 0;
   match.fire.set(key, next + rate * 900);
   return cap;
+}
+
+// Ekonomi. Sıra index.html'deki weapons dizisiyle, fiyatlar BALANCE ile aynı tutulmalı (13 = bıçak)
+const PRICES = [2900, 1800, 0, 800, 1800, 4700, 500, 1200, 2300, 2500, 2000, 3000, 4500, null, 500];
+const SIDES = new Set([2, 3, 6, 14]);
+const WIN_REWARD = 3000, LOSS_REWARD = 1900, MONEY_CAP = 9000;
+const isGun = (w) => Number.isInteger(w) && PRICES[w] != null;
+const slotOf = (w) => (SIDES.has(w) ? "sidearm" : "primary");
+// own: eldekiler, base: tur başındakiler, paid: bu turda ödenen (satınca geri döner)
+// Zırh/bomba harcaması tutulmaz: sunucudaki para yalnızca üst sınırdır, dürüst oyuncu reddedilmez
+const newEco = (money) => ({ money, own: { primary: null, sidearm: 2 }, base: { primary: null, sidearm: 2 }, paid: { primary: 0, sidearm: 0 } });
+const ecoOf = (room, p) => (p.eco ||= newEco(room.settings.money));
+const owns = (p, w) => isGun(w) && p.eco?.own[slotOf(w)] === w;
+// satın alma dışı el değiştirme (yerden alma, hediye, bırakma)
+function setGun(eco, slot, w) {
+  eco.own[slot] = eco.base[slot] = w;
+  eco.paid[slot] = 0;
+}
+
+// Hız sınırları: [saniyede yenilenen hak, en fazla birikim]. Birikim, ağda yığılan paketlere pay bırakır
+const LIMITS = {
+  all: [1200, 2400], // bağlantı başına her mesaj (10'a 10 botlu odanın kurucusu rahat sığar)
+  state: [30, 60], // oyuncu/bot başına; istemci 20 Hz gönderir
+  shot: [25, 40], // oyuncu/bot başına; en hızlı silah saniyede ~15 atar
+  nade: [2, 4], // oyuncu/bot başına
+  chat: [1, 5],
+  req: [3, 10],
+  settings: [5, 20],
+  team: [2, 6],
+  list_rooms: [2, 6],
+  create: [0.1, 3], // IP başına: art arda 3, sonra 10 sn'de 1
+  join: [1, 10], // IP başına: oda kodu denemeyi de yavaşlatır
+};
+const PER_ACTOR = new Set(["state", "shot", "nade"]); // kurucu botlar adına da gönderir
+const MAX_ROOMS = 200;
+const ipRates = new Map(); // ip -> Map(tür -> kova); yeniden bağlanmak sınırı sıfırlamasın
+
+function allow(buckets, type) {
+  const [rate, burst] = LIMITS[type];
+  const now = Date.now();
+  let b = buckets.get(type);
+  if (!b) buckets.set(type, (b = { left: burst, at: now }));
+  b.left = Math.min(burst, b.left + ((now - b.at) / 1000) * rate);
+  b.at = now;
+  if (b.left < 1) return false;
+  b.left--;
+  return true;
 }
 
 function send(ws, msg) {
@@ -182,6 +231,8 @@ function startMatch(room) {
   for (const p of room.players.values()) {
     p.got = null;
     p.pos = null;
+    p.eco = null;
+    p.died = false;
   }
   // oyundaki oyuncular "entered" kalır; herkes içerideyse beklemeden başlar
   sendLobby(room);
@@ -245,6 +296,11 @@ function startBuyPhase(room, fresh) {
   for (const p of room.players.values()) {
     p.got = null;
     p.hp = room.settings.hp;
+    const eco = ecoOf(room, p);
+    if (p.died) Object.assign(eco, newEco(eco.money)); // ölen silahlarını kaybeder
+    p.died = false;
+    eco.base = { ...eco.own };
+    eco.paid = { primary: 0, sidearm: 0 };
   }
   match.round++;
   match.phase = "buy";
@@ -259,9 +315,10 @@ function startRound(room) {
   const match = room.match;
   if (!match) return;
   match.phase = "live";
-  match.liveEnds = Date.now() + ROUND_TIME_MS;
-  match.timer = setTimeout(() => timeUp(room, match), ROUND_TIME_MS);
-  broadcast(room, { t: "round_start", round: match.round, score: match.score, duration: ROUND_TIME_MS / 1000 });
+  const time = roundTimeMs(room.settings.mode);
+  match.liveEnds = Date.now() + time;
+  match.timer = setTimeout(() => timeUp(room, match), time);
+  broadcast(room, { t: "round_start", round: match.round, score: match.score, duration: time / 1000 });
   checkWipe(room);
 }
 
@@ -290,6 +347,10 @@ function timeUp(room, match) {
 function finishRound(room, winner) {
   const match = room.match;
   if (winner) match.score[winner]++;
+  for (const p of room.players.values()) {
+    const eco = ecoOf(room, p);
+    eco.money = Math.min(MONEY_CAP, eco.money + (p.team === winner ? WIN_REWARD : LOSS_REWARD));
+  }
   clearTimeout(match.timer);
   if (winner && match.score[winner] >= room.settings.limit) {
     // Kilit: zamanlayıcı kurulmaz, yeni maç yalnızca next_match ile başlar
@@ -316,9 +377,15 @@ function leave(ws) {
     publishRooms();
     return;
   }
-  if (room.hostId === ws.id) room.hostId = rest[0].id;
+  if (room.hostId === ws.id) {
+    room.hostId = rest[0].id;
+    // yeni kurucu rakip botların ekonomisini hiç görmedi: devralabilmesi için gönder
+    const bots = [...room.players.values()].filter((p) => p.bot && p.eco_state).map((p) => ({ id: p.id, eco: p.eco_state }));
+    if (bots.length) send(rest[0].ws, { t: "bot_eco", bots });
+  }
   fillBots(room);
-  if (room.match && (!members(room, 1).length || !members(room, 2).length)) {
+  // maç bittiyse sonuç ekranı korunur; eksik takım sonraki maçı başlatırken denetlenir
+  if (room.match && room.match.phase !== "over" && (!members(room, 1).length || !members(room, 2).length)) {
     stopMatch(room);
     fillBots(room);
     broadcast(room, { t: "abort" });
@@ -326,6 +393,13 @@ function leave(ws) {
   sendLobby(room);
   if (room.match && room.match.phase === "wait" && rest.every((p) => p.entered)) startBuyPhase(room, room.match.round === 0);
   else checkWipe(room);
+}
+
+// Tur ortasında gelene aşamayı ve hayattakileri bildirir (izleyici modu ve bot devri için)
+function sendPhase(room, ws) {
+  const match = room.match;
+  if (!["buy", "live", "end"].includes(match?.phase)) return;
+  send(ws, { t: "phase", phase: match.phase, alive: [...match.alive], stats: match.stats });
 }
 
 function addHuman(room, ws, name) {
@@ -344,6 +418,7 @@ function addHuman(room, ws, name) {
   send(ws, { t: "joined", id });
   sendLobby(room);
   if (room.match?.phase === "over") send(ws, matchEndMessage(room));
+  sendPhase(room, ws); // oyuna girmeden kuruculuk geçebilir
   checkWipe(room); // yerine girilen bot takımın son hayattakisi olabilir
 }
 
@@ -392,7 +467,7 @@ const sameLevel = (p, g) => !Number.isFinite(p.pos?.y) || Math.abs(p.pos.y - g.y
 const placed = (p, g) => (near(p, g) ? g : { ...g, x: p.pos.x, z: p.pos.z });
 
 function dropOnDeath(room, who, msg) {
-  let guns = (Array.isArray(msg.guns) ? msg.guns.slice(0, 1) : []).map((g) => cleanGun(g, room.settings.map)).filter(Boolean);
+  let guns = (Array.isArray(msg.guns) ? msg.guns.slice(0, 1) : []).map((g) => cleanGun(g, room.settings.map)).filter((g) => g && owns(who, g.w));
   // ölen oyuncu son aldığı silahın onayını henüz görmediyse envanteri eskidir
   if (who.got && msg.seq !== who.got.seq) {
     // yeni alınan ana silahsa o düşer; tabancaysa yalnızca eldeki tek silah eski tabancaysa (ya da hiç yoksa)
@@ -423,7 +498,7 @@ function actor(room, ws, id) {
 const handlers = {
   team(room, me, msg) {
     const team = msg.team === 2 ? 2 : 1;
-    if (room.match || me.team === team) return;
+    if ((room.match && room.match.phase !== "over") || me.team === team) return; // maç bitince takım dengelenebilir
     if (members(room, team).filter((p) => !p.bot).length >= room.settings.mode) return;
     me.team = team;
     fillBots(room);
@@ -458,6 +533,7 @@ const handlers = {
       send(me.ws, buyMessage(room, true, Math.max(1, (match.buyEnds - Date.now()) / 1000)));
     } else {
       const left = match.phase === "live" ? Math.max(0, (match.liveEnds - Date.now()) / 1000) : 0;
+      sendPhase(room, me.ws); // istemci girerken durumunu sıfırlar, yeniden gönder
       send(me.ws, { t: "drops", drops: [...match.drops.values()], round: match.round, score: match.score, left });
     }
   },
@@ -479,6 +555,15 @@ const handlers = {
       msg = { ...msg, x: clamp(msg.x, -half, half), y: clamp(msg.y, -100, 40), z: clamp(msg.z, -half, half), hp: dead ? 0 : clamp(msg.hp, 0, room.settings.hp) };
       who.pos = { x: msg.x, y: msg.y, z: msg.z };
       if (match?.phase === "live") who.hp = msg.hp;
+      if (who.bot && msg.eco) {
+        who.eco_state = msg.eco; // botun para ve envanteri (kuruculuk devri için)
+        msg.ar = Number(msg.eco.armor) || 0; // rakip eco'yu görmez; hasar tahmini için yalnızca zırh
+      }
+      // para, yedek mermi ve bombalar yalnızca takım arkadaşlarına gider
+      const full = { ...msg, id: who.id };
+      const { eco, res, nd, ns, ...open } = full;
+      for (const p of room.players.values()) if (p.ws !== ws) send(p.ws, p.team === who.team ? full : open);
+      return;
     }
     broadcast(room, { ...msg, id: who.id }, ws);
   },
@@ -540,7 +625,8 @@ const handlers = {
   },
   drop(room, me, msg) {
     const gun = cleanGun(msg.gun, room.settings.map);
-    if (!canCarry(room.match, me) || !gun) return send(me.ws, { t: "drop_fail" });
+    if (!canCarry(room.match, me) || !gun || !owns(me, gun.w)) return send(me.ws, { t: "drop_fail" });
+    setGun(me.eco, slotOf(gun.w), null);
     takeGift(room.match, me.id, gun.w); // yere düşen hediye artık satılamaz
     broadcast(room, { t: "dropped", d: addDrop(room.match, placed(me, gun)), by: me.id });
   },
@@ -553,7 +639,12 @@ const handlers = {
     const d = match && match.drops.get(msg.drop);
     if (!d || !canCarry(match, who) || !near(who, d) || !sameLevel(who, d)) return send(ws, { t: "pickup_fail", ...(who.bot && { id: who.id, drop: msg.drop }) });
     match.drops.delete(d.id);
-    const gun = cleanGun(msg.swap, room.settings.map);
+    let gun = cleanGun(msg.swap, room.settings.map);
+    if (gun && !owns(who, gun.w)) gun = null; // sahip olmadığı silahı yere bırakamaz
+    if (isGun(d.w)) {
+      if (gun) setGun(ecoOf(room, who), slotOf(gun.w), null);
+      setGun(ecoOf(room, who), slotOf(d.w), d.w);
+    }
     const swap = gun ? addDrop(match, placed(who, gun)) : null;
     if (swap) takeGift(match, who.id, swap.w);
     who.got = { seq: (who.got ? who.got.seq : 0) + 1, gun: d, out: swap ? swap.w : null, side: !!msg.side };
@@ -572,10 +663,15 @@ const handlers = {
     const who = actor(room, ws, msg.id);
     if (!who) return;
     const to = room.players.get(msg.to);
-    if (!match || match.phase !== "buy" || !match.alive.has(who.id) || !to || to === who || to.team !== who.team || match.requests.get(to.id) !== msg.w) {
+    if (!match || match.phase !== "buy" || !match.alive.has(who.id) || !to || to === who || to.team !== who.team || match.requests.get(to.id) !== msg.w || !isGun(msg.w) || ecoOf(room, who).money < PRICES[msg.w]) {
       return send(ws, { t: "gift_fail", ...(who.bot && { id: who.id }) });
     }
     match.requests.delete(to.id);
+    who.eco.money -= PRICES[msg.w];
+    const eco = ecoOf(room, to), slot = slotOf(msg.w);
+    eco.money += eco.paid[slot]; // yerini aldığı, bu turda satın alınan silah iade edilir
+    eco.paid[slot] = 0;
+    eco.own[slot] = msg.w; // base korunur: hediyeyi satınca eski silaha dönülür
     match.gifts.push({ from: who.id, to: to.id, w: msg.w });
     toTeam(room, who.team, { t: "gift", from: who.id, to: to.id, w: msg.w });
   },
@@ -583,7 +679,27 @@ const handlers = {
   refund(room, me, msg) {
     const match = room.match;
     if (!match || match.phase !== "buy" || !takeGift(match, me.id, msg.w, msg.to)) return;
+    const giver = room.players.get(msg.to);
+    if (giver) ecoOf(room, giver).money += PRICES[msg.w];
     toTeam(room, me.team, { t: "refund", from: msg.to, by: me.id, w: msg.w });
+  },
+  // istemci satın alma/satıştan sonra iki yuvasını bildirir; parası yetmeyen değişiklik yazılmaz
+  loadout(room, me, msg, ws) {
+    const match = room.match;
+    const who = actor(room, ws, msg.id);
+    const buying = match && (match.phase === "buy" || (match.phase === "live" && Date.now() - match.buyEnds < 1000));
+    if (!who || !buying || !match.alive.has(who.id)) return;
+    const eco = ecoOf(room, who);
+    for (const slot of ["primary", "sidearm"]) {
+      const w = msg[slot];
+      if (w === eco.own[slot] || (w !== null && !(isGun(w) && slotOf(w) === slot))) continue;
+      const cost = w === null || w === eco.base[slot] ? 0 : PRICES[w];
+      const money = eco.money + eco.paid[slot] - cost;
+      if (money < 0) continue;
+      eco.money = money;
+      eco.paid[slot] = cost;
+      eco.own[slot] = w;
+    }
   },
   die(room, me, msg, ws) {
     const match = room.match;
@@ -597,6 +713,7 @@ const handlers = {
 function kill(room, who, msg) {
   const match = room.match;
   if (!match.alive.delete(who.id)) return;
+  who.died = true;
   dropOnDeath(room, who, msg);
   if (match.phase !== "live") return; // tur bittikten sonra ulaşan ölüm: skor değişmez, silah yine düşer
   const killer = room.players.get(msg.by) || who;
@@ -614,21 +731,34 @@ function kill(room, who, msg) {
   checkWipe(room);
 }
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
   ws.alive = true;
+  ws.rates = new Map();
+  // Render gibi vekil arkasında gerçek adres bu başlıktadır
+  const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress;
+  const allowIp = (type) => {
+    if (!ipRates.has(ip)) ipRates.set(ip, new Map());
+    return allow(ipRates.get(ip), type);
+  };
   ws.on("pong", () => { ws.alive = true; });
   // dinleyici olmazsa büyük/bozuk bir paket tüm sunucuyu düşürür
   ws.on("error", (err) => console.warn("Bağlantı hatası:", err.message));
   const onMessage = (raw) => {
+    if (!allow(ws.rates, "all")) return; // bozuk paketler de sayılır
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (!msg || typeof msg !== "object") return;
 
-    if (msg.t === "list_rooms") return sendRooms(ws);
+    if (msg.t === "list_rooms") {
+      if (allow(ws.rates, "list_rooms")) sendRooms(ws);
+      return;
+    }
 
     if (msg.t === "create" || msg.t === "join") {
       const name = cleanText(msg.name, 16);
       if (!name) return send(ws, { t: "error", text: "İsim zorunlu." });
+      if (!allowIp(msg.t)) return send(ws, { t: "error", text: "Çok hızlı deneme yapıldı, biraz bekle." });
+      if (msg.t === "create" && rooms.size >= MAX_ROOMS) return send(ws, { t: "error", text: "Sunucu dolu, sonra tekrar dene." });
       leave(ws);
       // harita listesi göndermeyen eski istemciler yalnızca ilk haritayı bilir
       ws.maps = Array.isArray(msg.maps) ? MAPS.filter((m) => msg.maps.includes(m)) : [MAPS[0]];
@@ -660,6 +790,11 @@ wss.on("connection", (ws) => {
         return;
       }
     }
+    if (Object.hasOwn(LIMITS, msg.t)) {
+      // kova doğrulanmış oyuncuya bağlıdır: uydurma id ile yeni kova açılamaz
+      const owner = PER_ACTOR.has(msg.t) ? actor(room, ws, msg.id) : ws;
+      if (!owner || !allow((owner.rates ||= new Map()), msg.t)) return;
+    }
     handlers[msg.t](room, room.players.get(ws.id), msg, ws);
   };
 
@@ -673,6 +808,10 @@ wss.on("connection", (ws) => {
 
 // Sessizce kopan bağlantılar odada hayalet oyuncu bırakmasın
 const heartbeat = setInterval(() => {
+  // 30 sn boyunca sessiz kalan adresin kovaları zaten dolmuştur
+  for (const [ip, buckets] of ipRates) {
+    if ([...buckets.values()].every((b) => Date.now() - b.at > 30000)) ipRates.delete(ip);
+  }
   for (const ws of wss.clients) {
     if (!ws.alive) { ws.terminate(); continue; }
     ws.alive = false;

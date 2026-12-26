@@ -780,6 +780,9 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
+    // Kapanış el sıkışması vekil arkasında saniyeler sürebilir: oda, "close" beklenmeden boşaltılır
+    if (msg.t === "leave") return leave(ws);
+
     const room = rooms.get(ws.room);
     if (!room || !Object.hasOwn(handlers, msg.t)) return;
     if (IN_MATCH.has(msg.t)) {

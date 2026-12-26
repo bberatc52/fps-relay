@@ -1,4 +1,5 @@
 const http = require("http");
+const { randomUUID } = require("crypto");
 const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 3000;
@@ -8,6 +9,7 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
+const names = new Map(); // ad anahtarı -> adı tutan bağlantı (sunucu geneli)
 const rooms = new Map(); // kod -> { code, public, hostId, nextId, settings, players: Map, match }
 
 const MODES = [1, 2, 3, 5, 10];
@@ -104,6 +106,7 @@ const LIMITS = {
   settings: [5, 20],
   team: [2, 6],
   list_rooms: [2, 6],
+  set_name: [0.5, 8], // IP başına
   create: [0.1, 3], // IP başına: art arda 3, sonra 10 sn'de 1
   join: [1, 10], // IP başına: oda kodu denemeyi de yavaşlatır
 };
@@ -406,7 +409,6 @@ function sendPhase(room, ws) {
 }
 
 function addHuman(room, ws, name) {
-  if (humans(room).some((p) => nameKey(p.name) === nameKey(name))) return send(ws, { t: "error", text: "Bu odada aynı isimde biri var. Başka bir isim seç." });
   const size = room.settings.mode;
   const count = (team) => members(room, team).filter((p) => !p.bot).length;
   const team = count(1) <= count(2) ? 1 : 2;
@@ -758,12 +760,32 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
+    if (msg.t === "set_name") {
+      const name = cleanText(msg.name, 16);
+      const fail = (text) => send(ws, { t: "error", code: "name", text });
+      if (!name) return fail("İsim zorunlu.");
+      if (!allowIp("set_name")) return fail("Çok hızlı deneme yapıldı, biraz bekle.");
+      const key = nameKey(name);
+      const mine = (other) => other === ws || (!!msg.token && other.token === msg.token);
+      const owner = names.get(key);
+      const inRoom = [...rooms.values()].some((r) => humans(r).some((p) => nameKey(p.name) === key && !mine(p.ws)));
+      if (inRoom || (owner && !mine(owner))) return fail("Bu kullanıcı adı zaten alınmış.");
+      if (names.get(ws.nameKey) === ws) names.delete(ws.nameKey); // eski adını bırak
+      ws.nameKey = key;
+      ws.token = randomUUID();
+      names.set(key, ws);
+      return send(ws, { t: "name_ok", name, token: ws.token });
+    }
+
     if (msg.t === "create" || msg.t === "join") {
       const name = cleanText(msg.name, 16);
       if (!name) return send(ws, { t: "error", text: "İsim zorunlu." });
       if (!allowIp(msg.t)) return send(ws, { t: "error", text: "Çok hızlı deneme yapıldı, biraz bekle." });
       if (msg.t === "create" && rooms.size >= MAX_ROOMS) return send(ws, { t: "error", text: "Sunucu dolu, sonra tekrar dene." });
+      const owner = names.get(nameKey(name));
+      if (!owner || owner.token !== msg.token) return send(ws, { t: "error", code: "name", text: "Kullanıcı adını Onayla düğmesiyle yeniden onayla." });
       leave(ws);
+      ws.token = msg.token;
       // harita listesi göndermeyen eski istemciler yalnızca ilk haritayı bilir
       ws.maps = Array.isArray(msg.maps) ? MAPS.filter((m) => msg.maps.includes(m)) : [MAPS[0]];
       let room;
@@ -810,7 +832,10 @@ wss.on("connection", (ws, req) => {
     try { onMessage(raw); } catch (err) { console.warn("Mesaj işlenemedi:", err.message); }
   });
 
-  ws.on("close", () => leave(ws));
+  ws.on("close", () => {
+    if (names.get(ws.nameKey) === ws) names.delete(ws.nameKey);
+    leave(ws);
+  });
 });
 
 // Sessizce kopan bağlantılar odada hayalet oyuncu bırakmasın

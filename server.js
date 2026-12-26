@@ -16,9 +16,62 @@ const MAPS = ["arena", "kasbah", "ucurum"]; // ilk harita varsayılan
 const MAP_HALF = { kasbah: 40, ucurum: 40 }; // yarı genişlik; yazılmayan haritalar 32 (index.html MAPS.half ile aynı olmalı)
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
+const MAX_ARMOR = 50; // index.html'deki en yüksek zırh
+const DIE_GRACE_MS = 2000; // ölümcül hasardan sonra istemcinin "die" göndermesi için süre
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
 const IN_MATCH = new Set(["state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift", "refund"]);
 const DEFAULTS = { map: MAPS[0], mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
+
+// Silah sınırları: [taban hasar, atış aralığı (sn), saçma, mesafe düşüşü]. index.html'deki BALANCE ile aynı tutulmalı!
+const WEAPONS = {
+  SPARK: [24, 0.2, 1, [12, 30, 0.7]], THORN: [15, 0.09, 1, [8, 25, 0.55]], WHISPER: [30, 0.15, 1, [20, 45, 0.83]],
+  ARBITER: [55, 0.45, 1, [15, 35, 0.75]], BUZZ: [14, 0.065, 1, [8, 25, 0.55]], DOWNPOUR: [17, 0.075, 1, [10, 30, 0.6]],
+  BREACHER: [13, 0.85, 8], CYCLONE: [10, 0.38, 8], FALCON: [90, 1.1, 1, [35, 60, 0.9]],
+  HARPOON: [50, 0.28, 1, [30, 55, 0.85]], TEMPEST: [27, 0.105, 1, [25, 50, 0.85]], SLEDGE: [22, 0.1, 1, [20, 45, 0.75]],
+  DOOMSDAY: [22, 0.075, 1, [20, 45, 0.75]], PINNACLE: [150, 1.4, 1],
+};
+const HEAD_MULT = 2.4;
+const KNIFE_NAME = "COMMANDO KNIFE";
+const KNIFE_RATE = 0.45;
+const KNIFE_RANGE = 6; // 2.4 m erişim + gövde + gecikme payı
+const NADE_NAME = "EL BOMBASI";
+const NADE_WINDOW_MS = 6000;
+const RATE_SLACK_MS = 800; // ağda yığılıp birlikte gelen paketler için pay
+const LAG_DIST = 4; // konum gecikmesi payı (m)
+
+// Bu isabette kabul edilebilecek en yüksek ham hasar; imkânsızsa 0
+function maxDamage(match, from, to, msg) {
+  const dist = from.pos && to.pos ? Math.hypot(from.pos.x - to.pos.x, from.pos.z - to.pos.z) : 0;
+  const now = Date.now();
+  if (msg.name === NADE_NAME) {
+    // önce bomba atılmış olmalı; her bomba her hedefe bir kez hasar verir
+    const nade = (match.nades.get(from.id) || []).find((n) => now - n.at < NADE_WINDOW_MS && !n.hit.has(to.id));
+    if (!nade) return 0;
+    nade.hit.add(to.id);
+    return 100;
+  }
+  let cap, rate;
+  if (msg.name === KNIFE_NAME) {
+    if (dist > KNIFE_RANGE) return 0;
+    cap = 270; // ağır saplama 75, sırttan x2, kafa x1.8
+    rate = KNIFE_RATE;
+  } else {
+    if (!Object.hasOwn(WEAPONS, msg.name)) return 0;
+    const [dmg, interval, pellets, fall] = WEAPONS[msg.name];
+    const d = Math.max(0, dist - LAG_DIST);
+    let k = 1;
+    if (pellets > 1) k = Math.min(1, Math.max(0.3, 1.3 - d / 30));
+    else if (fall) k = 1 - (1 - fall[2]) * Math.min(1, Math.max(0, (d - fall[0]) / (fall[1] - fall[0])));
+    cap = dmg * pellets * k * (msg.head ? HEAD_MULT : 1);
+    rate = interval;
+  }
+  // atış hızı: atan-hedef çifti başına (bir pompalı atışı birden çok hedefe değebilir)
+  const key = from.id + ":" + to.id;
+  const next = Math.max(match.fire.get(key) || 0, now);
+  if (next - now > RATE_SLACK_MS) return 0;
+  match.fire.set(key, next + rate * 900);
+  return cap;
+}
 
 function send(ws, msg) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
@@ -124,7 +177,7 @@ function stopMatch(room) {
 function startMatch(room) {
   if ((room.match && room.match.phase !== "over") || !members(room, 1).length || !members(room, 2).length) return false;
   if (room.match) clearTimeout(room.match.timer);
-  room.match = { id: ++room.matchSeq, phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), drops: new Map(), dropId: 0, requests: new Map(), gifts: [], buyEnds: 0, result: null, timer: null };
+  room.match = { id: ++room.matchSeq, phase: "wait", round: 0, score: { 1: 0, 2: 0 }, alive: new Set(), stats: {}, damage: new Map(), taken: new Map(), fire: new Map(), nades: new Map(), drops: new Map(), dropId: 0, requests: new Map(), gifts: [], buyEnds: 0, result: null, timer: null };
   for (const p of room.players.values()) {
     p.got = null;
     p.pos = null;
@@ -182,6 +235,9 @@ function startBuyPhase(room, fresh) {
     return;
   }
   match.damage.clear(); // asist kayıtları tur başına
+  match.taken.clear();
+  match.fire.clear();
+  match.nades.clear();
   match.drops.clear();
   match.requests.clear(); // silah istekleri satın alma aşamasına özeldir
   match.gifts = [];
@@ -389,7 +445,17 @@ const handlers = {
   state(room, me, msg, ws) {
     const who = actor(room, ws, msg.id);
     if (!who) return;
-    if (msg.t === "state" && Number.isFinite(msg.x) && Number.isFinite(msg.z)) who.pos = { x: msg.x, y: msg.y, z: msg.z };
+    if (msg.t === "state") {
+      // kaba sınır kontrolü: bozuk paket atılır, aşırı değerler sıkıştırılır
+      if (![msg.x, msg.y, msg.z, msg.hp].every(Number.isFinite)) return;
+      const match = room.match;
+      const half = MAP_HALF[room.settings.map] || 32;
+      const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+      // sunucunun ölü saydığı oyuncu başkalarına canlı görünemez
+      const dead = match && (match.phase === "live" || match.phase === "end") && !match.alive.has(who.id);
+      msg = { ...msg, x: clamp(msg.x, -half, half), y: clamp(msg.y, -100, 40), z: clamp(msg.z, -half, half), hp: dead ? 0 : clamp(msg.hp, 0, room.settings.hp) };
+      who.pos = { x: msg.x, y: msg.y, z: msg.z };
+    }
     broadcast(room, { ...msg, id: who.id }, ws);
   },
   shot(room, me, msg, ws) {
@@ -400,6 +466,13 @@ const handlers = {
     handlers.state(room, me, msg, ws);
   },
   nade(room, me, msg, ws) {
+    const match = room.match;
+    const who = actor(room, ws, msg.id);
+    // yalnızca hasar verebilecek el bombaları kaydedilir; turda en fazla 2
+    if (who && msg.k === "he" && match.alive.has(who.id) && (match.phase === "live" || (match.phase === "buy" && match.buyEnds - Date.now() < 3000))) {
+      const list = match.nades.get(who.id) || [];
+      if (list.length < 2) match.nades.set(who.id, [...list, { at: Date.now(), hit: new Set() }]);
+    }
     handlers.shot(room, me, msg, ws);
   },
   hit(room, me, msg, ws) {
@@ -407,12 +480,14 @@ const handlers = {
     if (!match || match.phase !== "live") return;
     const from = actor(room, ws, msg.from);
     const to = room.players.get(msg.to);
-    const dmg = Number(msg.dmg);
+    let dmg = Number(msg.dmg);
     // atıldıktan sonra sahibi ölse de el bombası hasar verir
-    const thrown = msg.name === "EL BOMBASI";
+    const thrown = msg.name === NADE_NAME;
     if (!from || !to || !match.alive.has(to.id) || (!match.alive.has(from.id) && !thrown) || !Number.isFinite(dmg)) return;
     if (to !== from && to.team === from.team && !room.settings.ff) return;
-    if (to.team !== from.team && dmg > 0) {
+    dmg = Math.min(dmg, maxDamage(match, from, to, msg));
+    if (!(dmg > 0)) return;
+    if (to.team !== from.team) {
       if (!match.damage.has(to.id)) match.damage.set(to.id, new Set());
       match.damage.get(to.id).add(from.id);
     }
@@ -421,10 +496,23 @@ const handlers = {
       t: "hit",
       from: from.id,
       to: to.id,
-      dmg: Math.min(1000, Math.max(0, dmg)),
+      dmg,
       head: !!msg.head,
       name: cleanText(msg.name, 30),
     });
+    // Güvenlik ağı: zırh dahil ölmesi gerekenin iki katı ham hasar alan hâlâ "die" göndermediyse öldür
+    const total = (match.taken.get(to.id) || 0) + dmg;
+    match.taken.set(to.id, total);
+    const limit = 2 * (room.settings.hp + MAX_ARMOR);
+    // yalnızca sınırın ilk aşıldığı isabette tek zamanlayıcı kurulur
+    if (total < limit || total - dmg >= limit) return;
+    const round = match.round;
+    setTimeout(() => {
+      // tur/maç değiştiyse, oyuncu öldüyse ya da çıktıysa dokunma
+      if (room.match !== match || match.round !== round || match.phase !== "live") return;
+      if (room.players.get(to.id) !== to || !match.alive.has(to.id)) return;
+      kill(room, to, { by: from.id, name: cleanText(msg.name, 30), head: !!msg.head });
+    }, DIE_GRACE_MS);
   },
   drop(room, me, msg) {
     const gun = cleanGun(msg.gun, room.settings.map);
@@ -477,24 +565,30 @@ const handlers = {
     const match = room.match;
     if (!match || (match.phase !== "live" && match.phase !== "end")) return;
     const who = actor(room, ws, msg.id);
-    if (!who || !match.alive.delete(who.id)) return;
-    dropOnDeath(room, who, msg);
-    if (match.phase !== "live") return; // tur bittikten sonra ulaşan ölüm: skor değişmez, silah yine düşer
-    const killer = room.players.get(msg.by) || who;
-    const stat = (id) => (match.stats[id] ||= { k: 0, d: 0, a: 0, h: 0 });
-    stat(who.id).d++;
-    if (killer.team !== who.team) {
-      stat(killer.id).k++;
-      if (msg.head) stat(killer.id).h++;
-    }
-    for (const id of match.damage.get(who.id) || []) {
-      const helper = room.players.get(id);
-      if (helper && id !== killer.id && helper.team !== who.team) stat(id).a++;
-    }
-    broadcast(room, { t: "kill", stats: match.stats, id: who.id, by: killer.id, name: cleanText(msg.name, 30), head: !!msg.head });
-    checkWipe(room);
+    if (who) kill(room, who, msg);
   },
 };
+
+// Ölümü işler; aynı oyuncu için ikinci çağrı yok sayılır
+function kill(room, who, msg) {
+  const match = room.match;
+  if (!match.alive.delete(who.id)) return;
+  dropOnDeath(room, who, msg);
+  if (match.phase !== "live") return; // tur bittikten sonra ulaşan ölüm: skor değişmez, silah yine düşer
+  const killer = room.players.get(msg.by) || who;
+  const stat = (id) => (match.stats[id] ||= { k: 0, d: 0, a: 0, h: 0 });
+  stat(who.id).d++;
+  if (killer.team !== who.team) {
+    stat(killer.id).k++;
+    if (msg.head) stat(killer.id).h++;
+  }
+  for (const id of match.damage.get(who.id) || []) {
+    const helper = room.players.get(id);
+    if (helper && id !== killer.id && helper.team !== who.team) stat(id).a++;
+  }
+  broadcast(room, { t: "kill", stats: match.stats, id: who.id, by: killer.id, name: cleanText(msg.name, 30), head: !!msg.head });
+  checkWipe(room);
+}
 
 wss.on("connection", (ws) => {
   ws.alive = true;

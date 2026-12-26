@@ -140,6 +140,9 @@ function cleanText(v, max) {
   return String(v || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, max);
 }
 
+// Aynı görünen isimler aynı sayılır: büyük/küçük harf, I/İ/ı/i, fazladan boşluk ve görünmez karakter farkı yok
+const nameKey = (name) => name.normalize("NFKC").replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/\s+/g, " ").trim().toLocaleLowerCase("tr").replace(/ı/g, "i");
+
 const members = (room, team) => [...room.players.values()].filter((p) => p.team === team);
 const humans = (room) => [...room.players.values()].filter((p) => !p.bot);
 
@@ -403,6 +406,7 @@ function sendPhase(room, ws) {
 }
 
 function addHuman(room, ws, name) {
+  if (humans(room).some((p) => nameKey(p.name) === nameKey(name))) return send(ws, { t: "error", text: "Bu odada aynı isimde biri var. Başka bir isim seç." });
   const size = room.settings.mode;
   const count = (team) => members(room, team).filter((p) => !p.bot).length;
   const team = count(1) <= count(2) ? 1 : 2;

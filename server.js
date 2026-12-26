@@ -217,7 +217,7 @@ function sendLobby(room) {
     over: room.match?.phase === "over",
     mid: room.matchSeq,
     public: room.public,
-    players: [...room.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, bot: p.bot })),
+    players: [...room.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, bot: p.bot, ready: p.bot || !!p.entered })),
   });
   publishRooms(); // katılma, ayrılma, ayar ve maç durumu değişiklikleri buradan geçer
 }
@@ -532,6 +532,7 @@ const handlers = {
     if (match.phase === "over") {
       send(me.ws, matchEndMessage(room));
     } else if (match.phase === "wait") {
+      sendLobby(room); // bekleme ekranındaki hazır listesi güncellensin
       if (match.expired || humans(room).every((p) => p.entered)) startBuyPhase(room, match.round === 0);
     } else if (match.phase === "buy") {
       match.alive.add(me.id);

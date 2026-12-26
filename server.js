@@ -16,6 +16,7 @@ const MAPS = ["arena", "kasbah", "ucurum"]; // ilk harita varsayılan
 const MAP_HALF = { kasbah: 40, ucurum: 40 }; // yarı genişlik; yazılmayan haritalar 32 (index.html MAPS.half ile aynı olmalı)
 const ENTER_TIMEOUT_MS = 20000; // herkesin oyuna girmesi için en uzun bekleme
 const ROUND_END_MS = 5000;
+const ROUND_TIME_MS = Number(process.env.ROUND_TIME_MS) || 120000; // tur süre sınırı
 const MAX_ARMOR = 50; // index.html'deki en yüksek zırh
 const DIE_GRACE_MS = 2000; // ölümcül hasardan sonra istemcinin "die" göndermesi için süre
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
@@ -241,7 +242,10 @@ function startBuyPhase(room, fresh) {
   match.drops.clear();
   match.requests.clear(); // silah istekleri satın alma aşamasına özeldir
   match.gifts = [];
-  for (const p of room.players.values()) p.got = null;
+  for (const p of room.players.values()) {
+    p.got = null;
+    p.hp = room.settings.hp;
+  }
   match.round++;
   match.phase = "buy";
   match.alive = new Set([...room.players.values()].filter((p) => p.bot || p.entered).map((p) => p.id));
@@ -255,7 +259,9 @@ function startRound(room) {
   const match = room.match;
   if (!match) return;
   match.phase = "live";
-  broadcast(room, { t: "round_start", round: match.round, score: match.score });
+  match.liveEnds = Date.now() + ROUND_TIME_MS;
+  match.timer = setTimeout(() => timeUp(room, match), ROUND_TIME_MS);
+  broadcast(room, { t: "round_start", round: match.round, score: match.score, duration: ROUND_TIME_MS / 1000 });
   checkWipe(room);
 }
 
@@ -266,10 +272,26 @@ function checkWipe(room) {
   const one = up(1);
   const two = up(2);
   if (one && two) return;
-  const winner = one ? 1 : 2;
-  match.score[winner]++;
+  finishRound(room, one ? 1 : 2);
+}
+
+// Süre doldu: hayatta kalanı çok olan takım, eşitse toplam canı yüksek olan; o da eşitse berabere
+function timeUp(room, match) {
+  if (room.match !== match || match.phase !== "live") return;
+  const up = (team) => members(room, team).filter((p) => match.alive.has(p.id));
+  const hp = (list) => list.reduce((sum, p) => sum + (p.hp ?? room.settings.hp), 0);
+  const one = up(1);
+  const two = up(2);
+  const diff = one.length - two.length || Math.round(hp(one) - hp(two));
+  finishRound(room, diff > 0 ? 1 : diff < 0 ? 2 : 0);
+}
+
+// winner 0 = berabere, skor değişmez
+function finishRound(room, winner) {
+  const match = room.match;
+  if (winner) match.score[winner]++;
   clearTimeout(match.timer);
-  if (match.score[winner] >= room.settings.limit) {
+  if (winner && match.score[winner] >= room.settings.limit) {
     // Kilit: zamanlayıcı kurulmaz, yeni maç yalnızca next_match ile başlar
     match.phase = "over";
     match.result = matchResult(room, winner);
@@ -435,7 +457,8 @@ const handlers = {
       refreshBots(room);
       send(me.ws, buyMessage(room, true, Math.max(1, (match.buyEnds - Date.now()) / 1000)));
     } else {
-      send(me.ws, { t: "drops", drops: [...match.drops.values()], round: match.round, score: match.score });
+      const left = match.phase === "live" ? Math.max(0, (match.liveEnds - Date.now()) / 1000) : 0;
+      send(me.ws, { t: "drops", drops: [...match.drops.values()], round: match.round, score: match.score, left });
     }
   },
   chat(room, me, msg) {
@@ -455,6 +478,7 @@ const handlers = {
       const dead = match && (match.phase === "live" || match.phase === "end") && !match.alive.has(who.id);
       msg = { ...msg, x: clamp(msg.x, -half, half), y: clamp(msg.y, -100, 40), z: clamp(msg.z, -half, half), hp: dead ? 0 : clamp(msg.hp, 0, room.settings.hp) };
       who.pos = { x: msg.x, y: msg.y, z: msg.z };
+      if (match?.phase === "live") who.hp = msg.hp;
     }
     broadcast(room, { ...msg, id: who.id }, ws);
   },

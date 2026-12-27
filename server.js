@@ -23,7 +23,7 @@ const roundTimeMs = (mode) => Number(process.env.ROUND_TIME_MS) || ({ 1: 60, 2: 
 const MAX_ARMOR = 50; // index.html'deki en yüksek zırh
 const DIE_GRACE_MS = 2000; // ölümcül hasardan sonra istemcinin "die" göndermesi için süre
 // Yalnızca maç içinde anlamlı mesajlar: güncel maç kimliğini (mid) taşımak zorunda
-const IN_MATCH = new Set(["loadout", "state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift", "refund"]);
+const IN_MATCH = new Set(["loadout", "state", "shot", "nade", "hit", "drop", "pickup", "die", "req", "gift", "refund", "ping", "pad"]);
 const DEFAULTS = { map: MAPS[0], mode: 1, limit: 5, money: 800, buyTime: 15, hp: 100, ff: false, barrier: true, bots: false, diff: "normal" };
 
 // Silah sınırları: [taban hasar, atış aralığı (sn), saçma, mesafe düşüşü]. index.html'deki BALANCE ile aynı tutulmalı!
@@ -581,6 +581,17 @@ const handlers = {
     if (!who || (match && match.phase === "live" && !match.alive.has(who.id))) return;
     handlers.state(room, me, msg, ws);
   },
+  // işaret yalnızca takıma gider; ped mesajı yalnızca ses içindir
+  ping(room, me, msg) {
+    const { k, x, y, z } = msg, now = Date.now();
+    if (!Number.isInteger(k) || k < 0 || k > 4 || ![x, y, z].every(Number.isFinite) || now - (me.pingAt || 0) < 600) return;
+    me.pingAt = now;
+    for (const p of room.players.values()) if (p !== me && p.team === me.team) send(p.ws, { t: "ping", from: me.id, k, x, y, z });
+  },
+  pad(room, me, msg) {
+    if (msg.i !== 0 && msg.i !== 1) return;
+    for (const p of room.players.values()) if (p !== me) send(p.ws, { t: "pad", i: msg.i });
+  },
   nade(room, me, msg, ws) {
     const match = room.match;
     const who = actor(room, ws, msg.id);
@@ -680,7 +691,7 @@ const handlers = {
     eco.paid[slot] = 0;
     eco.own[slot] = msg.w; // base korunur: hediyeyi satınca eski silaha dönülür
     match.gifts.push({ from: who.id, to: to.id, w: msg.w });
-    toTeam(room, who.team, { t: "gift", from: who.id, to: to.id, w: msg.w });
+    toTeam(room, who.team, { t: "gift", from: who.id, to: to.id, w: msg.w, seq: (match.invSeq = Math.max((match.invSeq || 0) + 1, Date.now())) });
   },
   // hediye silah satıldı: parası alan kişiye döner
   refund(room, me, msg) {
@@ -688,7 +699,7 @@ const handlers = {
     if (!match || match.phase !== "buy" || !takeGift(match, me.id, msg.w, msg.to)) return;
     const giver = room.players.get(msg.to);
     if (giver) ecoOf(room, giver).money += PRICES[msg.w];
-    toTeam(room, me.team, { t: "refund", from: msg.to, by: me.id, w: msg.w });
+    toTeam(room, me.team, { t: "refund", from: msg.to, by: me.id, w: msg.w, seq: (match.invSeq = Math.max((match.invSeq || 0) + 1, Date.now())) });
   },
   // istemci satın alma/satıştan sonra iki yuvasını bildirir; parası yetmeyen değişiklik yazılmaz
   loadout(room, me, msg, ws) {
